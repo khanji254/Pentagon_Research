@@ -95,14 +95,14 @@ const int PIN_OPTO_KILL           = 3;       // Output driving isolated brake op
 const int PIN_KEY_SWITCH_OUT      = 8;       // Output driving ignition wake optocoupler (A10)
 const int PIN_LATCH_SWITCH_IN     = 2;       // Physical cruise latch toggle switch
 const int PIN_BRAKE_IN            = 11;      // Input from physical brake handle lever
-const int PIN_ATTACHMENT_LED      = 13;      // Attachment-DETECTED indicator LED (active-low, sink-driven).
+const int PIN_ATTACHMENT_LED      = 10;      // Attachment-DETECTED indicator LED (active-low, sink-driven).
 const int PIN_TILLER_MODE_LED     = A14;     // Lit while in Tiller mode (active-HIGH)
 const int PIN_ATTACH_MODE_LED     = A13;     // Lit while in Attachment mode (active-HIGH)
 
 // 3-way direction selector: REVERSE and NEUTRAL are sensed contacts (Active Low).
-const int PIN_REVERSE_SWITCH_IN   = 23;      // 3-way selector, REVERSE contact (Active Low)
-const int PIN_NEUTRAL_SWITCH_IN   = 25;      // 3-way selector, NEUTRAL contact (Active Low)
-const int PIN_FORWARD_LED_OUT     = 27;      // Forward indicator LED (OUTPUT, sink-driven: LOW = lit)
+const int PIN_REVERSE_SWITCH_IN   = 22;      // 3-way selector, REVERSE contact (Active Low)
+const int PIN_NEUTRAL_SWITCH_IN   = 26;      // 3-way selector, NEUTRAL contact (Active Low)
+const int PIN_FORWARD_LED_OUT     = 28;      // Forward indicator LED (OUTPUT, sink-driven: LOW = lit)
 
 const uint8_t DAC_I2C_ADDRESS     = 0x60;    // Hardware base address for MCP4725
 const uint8_t LCD_I2C_ADDRESS     = 0x27;    // Standard PCF8574 default address

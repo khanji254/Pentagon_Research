@@ -1,0 +1,351 @@
+/*
+  Arduino Mega MAX485 - Default Receive / Manual Transmit
+
+  Hardware:
+  - Arduino Mega
+  - MAX485 module
+  - DE/RE connected to Mega pin 3
+  - DI to TX1 pin 18
+  - RO to RX1 pin 19
+
+  Behavior:
+  - Default mode is RECEIVE
+  - Received RS485 packets are printed as HEX and ASCII
+  - You can transmit from the Serial Monitor
+
+  Serial Monitor commands:
+  Plain text:
+      hello controller
+    Sends:
+      hello controller\n
+
+  Raw bytes:
+      HEX:01 02 03 AA BB
+    Sends raw bytes:
+      0x01 0x02 0x03 0xAA 0xBB
+
+  Notes:
+  - Change RS485_BAUD to match the controller
+  - Change parity if required
+*/
+
+#define RS485 Serial1
+
+// Your DE/RE control pin
+const uint8_t DE_RE_PIN = 3;
+
+// IMPORTANT:
+// Set this to the controller baud rate
+const unsigned long RS485_BAUD = 9600;
+
+// Receive packet buffer
+byte rxBuffer[256];
+size_t rxCount = 0;
+unsigned long lastRxByteTime = 0;
+
+// Silence timeout used to group received bytes into a packet.
+// For Modbus RTU at 9600 baud, 5 to 10 ms is usually okay.
+const unsigned long RX_SILENCE_TIMEOUT_MS = 10;
+
+// Serial Monitor input buffer
+String serialInput = "";
+
+
+// ------------------------------------------------------------
+// RS485 transmit function
+// ------------------------------------------------------------
+void rs485SendBytes(const byte *data, size_t len) {
+  // Enable transmitter, disable receiver
+  digitalWrite(DE_RE_PIN, HIGH);
+
+  // Small delay to allow MAX485 driver enable
+  delayMicroseconds(25);
+
+  // Send bytes
+  RS485.write(data, len);
+
+  // Wait until all bytes are transmitted
+  RS485.flush();
+
+  // Small safety delay before switching back to receive mode
+  delayMicroseconds(100);
+
+  // Return to receive mode
+  digitalWrite(DE_RE_PIN, LOW);
+}
+
+
+// ------------------------------------------------------------
+// Helper: print one byte as two HEX characters
+// ------------------------------------------------------------
+void printHexByte(byte b) {
+  if (b < 0x10) {
+    Serial.print('0');
+  }
+  Serial.print(b, HEX);
+}
+
+
+// ------------------------------------------------------------
+// Helper: check if character is valid HEX
+// ------------------------------------------------------------
+bool isHexChar(char c) {
+  return (
+    (c >= '0' && c <= '9') ||
+    (c >= 'A' && c <= 'F') ||
+    (c >= 'a' && c <= 'f')
+  );
+}
+
+
+// ------------------------------------------------------------
+// Parse HEX text into bytes
+//
+// Accepts:
+// "01 02 0A"
+// "01,02,0A"
+// "01:02:0A"
+// "0x01 0x02"
+// "0102 0A"
+//
+// Returns:
+// number of bytes parsed
+// -1 if error
+// ------------------------------------------------------------
+int parseHexBytes(String hexText, byte *out, int maxLen) {
+  hexText.trim();
+
+  // Remove common separators
+  hexText.replace(" ", "");
+  hexText.replace(",", "");
+  hexText.replace(":", "");
+  hexText.replace("0x", "");
+  hexText.replace("0X", "");
+
+  if (hexText.length() == 0) {
+    return 0;
+  }
+
+  // Must have even number of HEX characters
+  if (hexText.length() % 2 != 0) {
+    return -1;
+  }
+
+  int byteCount = hexText.length() / 2;
+
+  if (byteCount > maxLen) {
+    return -1;
+  }
+
+  for (int i = 0; i < byteCount; i++) {
+    char c1 = hexText[i * 2];
+    char c2 = hexText[i * 2 + 1];
+
+    if (!isHexChar(c1) || !isHexChar(c2)) {
+      return -1;
+    }
+
+    char temp[3];
+    temp[0] = c1;
+    temp[1] = c2;
+    temp[2] = '\0';
+
+    out[i] = (byte)strtoul(temp, NULL, 16);
+  }
+
+  return byteCount;
+}
+
+
+// ------------------------------------------------------------
+// Print received RS485 packet
+// ------------------------------------------------------------
+void printRxPacket() {
+  if (rxCount == 0) {
+    return;
+  }
+
+  Serial.print("RX ");
+  Serial.print(rxCount);
+  Serial.print(" bytes: ");
+
+  // Print HEX
+  for (size_t i = 0; i < rxCount; i++) {
+    printHexByte(rxBuffer[i]);
+    Serial.print(' ');
+  }
+
+  Serial.print(" | ");
+
+  // Print ASCII where possible
+  for (size_t i = 0; i < rxCount; i++) {
+    if (rxBuffer[i] >= 32 && rxBuffer[i] <= 126) {
+      Serial.write(rxBuffer[i]);
+    } else {
+      Serial.print('.');
+    }
+  }
+
+  Serial.println();
+
+  rxCount = 0;
+}
+
+
+// ------------------------------------------------------------
+// Process command typed into Serial Monitor
+// ------------------------------------------------------------
+void processCommand(String cmd) {
+  cmd.trim();
+
+  if (cmd.length() == 0) {
+    return;
+  }
+
+  String upper = cmd;
+  upper.toUpperCase();
+
+  // ------------------------------------------------------------
+  // HEX transmit mode
+  // Example:
+  // HEX:01 03 00 00 00 01 84 0A
+  // ------------------------------------------------------------
+  if (upper.startsWith("HEX:")) {
+    String hexPart = cmd.substring(4);
+
+    byte txData[128];
+    int txLen = parseHexBytes(hexPart, txData, 128);
+
+    if (txLen > 0) {
+      rs485SendBytes(txData, txLen);
+
+      Serial.print("TX ");
+      Serial.print(txLen);
+      Serial.print(" raw bytes: ");
+
+      for (int i = 0; i < txLen; i++) {
+        printHexByte(txData[i]);
+        Serial.print(' ');
+      }
+
+      Serial.println();
+    }
+
+    else if (txLen == 0) {
+      Serial.println("No HEX bytes entered. Example: HEX:01 02 03");
+    }
+
+    else {
+      Serial.println("HEX format error. Example: HEX:01 02 03 AA BB");
+    }
+  }
+
+  // ------------------------------------------------------------
+  // Plain text transmit mode
+  // Example:
+  // hello controller
+  //
+  // Sends:
+  // hello controller\n
+  // ------------------------------------------------------------
+  else {
+    String text = cmd + "\n";
+
+    rs485SendBytes((const byte *)text.c_str(), text.length());
+
+    Serial.print("TX text: ");
+    Serial.println(cmd);
+  }
+}
+
+
+// ------------------------------------------------------------
+// Setup
+// ------------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(DE_RE_PIN, OUTPUT);
+
+  // Default to receive mode
+  digitalWrite(DE_RE_PIN, LOW);
+
+  // Default is 8 data bits, no parity, 1 stop bit
+  RS485.begin(RS485_BAUD);
+
+  // If your controller uses even parity, use this instead:
+  // RS485.begin(9600, SERIAL_8E1);
+
+  // If your controller uses odd parity, use this instead:
+  // RS485.begin(9600, SERIAL_8O1);
+
+  // Wait briefly for USB serial monitor
+  while (!Serial && millis() < 3000) {
+    // wait
+  }
+
+  Serial.println();
+  Serial.println("Mega MAX485 ready.");
+  Serial.println("Default mode: RECEIVE");
+  Serial.println();
+  Serial.println("To send plain text:");
+  Serial.println("  hello controller");
+  Serial.println();
+  Serial.println("To send raw bytes:");
+  Serial.println("  HEX:01 02 03 AA BB");
+  Serial.println();
+}
+
+
+// ------------------------------------------------------------
+// Loop
+// ------------------------------------------------------------
+void loop() {
+
+  // ----------------------------------------------------------
+  // 1. Read commands from USB Serial Monitor
+  // ----------------------------------------------------------
+  while (Serial.available()) {
+    char c = Serial.read();
+
+    if (c == '\n' || c == '\r') {
+      processCommand(serialInput);
+      serialInput = "";
+    }
+
+    else if (c >= 32) {
+      serialInput += c;
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 2. Receive RS485 data by default
+  // ----------------------------------------------------------
+  while (RS485.available()) {
+    byte b = RS485.read();
+
+    if (rxCount < sizeof(rxBuffer)) {
+      rxBuffer[rxCount] = b;
+      rxCount++;
+      lastRxByteTime = millis();
+    }
+
+    // Print immediately if newline is received
+    if (b == '\n') {
+      printRxPacket();
+    }
+
+    // If buffer is full, print and start a new packet
+    if (rxCount >= sizeof(rxBuffer)) {
+      printRxPacket();
+    }
+  }
+
+  // ----------------------------------------------------------
+  // 3. If no new bytes arrive for a short time,
+  //    print the received packet
+  // ----------------------------------------------------------
+  if (rxCount > 0 && (millis() - lastRxByteTime >= RX_SILENCE_TIMEOUT_MS)) {
+    printRxPacket();
+  }
+}

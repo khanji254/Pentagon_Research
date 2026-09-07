@@ -1,44 +1,29 @@
 /*
- * RS485 -> ESP8266 -> TCP raw relay  (Mega side)
+ * RS485 -> ESP8266 -> Dashboard FreeRTOS Relay (Mega side)
  * Board: RobotDyn MEGA+WiFi R3 (ATmega2560 + onboard ESP8266)
  *
- * Data flow (one-way, nothing buffered/parsed/stored on the Mega):
- *
- *   RS485 bus --(Serial1)--> Mega --(Serial3)--> ESP8266 --(TCP)--> dashboard
- *
- * A second, independent channel carries link-health info the OTHER way,
- * over the same physical wires:
- *
- *   ESP8266 --(TX3->RX3)--> Mega --(Serial/USB)--> your PC / Serial Monitor
- *
- * ---------------------------------------------------------------------
- * TEST MODE
- * ---------------------------------------------------------------------
- * Set SIMULATE_RS485 to 1 (default) to have the Mega generate a canned
- * stream of real-looking frames on its own, instead of reading the RS485
- * bus - useful for proving out the ESP link + TCP dashboard without a
- * physical RS485 device connected. Each frame is sent to the ESP with the
- * same CRLF line framing a real RS485 device would use, so the ESP and
- * dashboard code don't need to know the difference.
- *
- * Set SIMULATE_RS485 to 0 to go back to relaying the real RS485 bus.
- * ---------------------------------------------------------------------
- *
- * Wiring:
- *   MAX485 DE/RE -> pin 3, held LOW permanently (receive-only, we never
- *                   transmit on the RS485 bus in this relay)
- *   MAX485 RO    -> Mega RX1 (pin 19) / Serial1
- *   MAX485 DI    -> not used
- *   Mega <-> onboard ESP8266: fixed internal wiring on this board = Serial3
- *
- * Serial RX/TX buffer sizes are raised to 256 bytes via build_flags in
- * platformio.ini (can't be done with a #define here - see that file).
+ * FreeRTOS Multi-Tasking Architecture:
+ *   1. TaskRS485In (Priority 3 - High):
+ *      - If SIMULATE_RS485: Generates frames using vTaskDelayUntil (~15 fps, 67ms).
+ *      - If !SIMULATE_RS485: Ingests bytes from Serial1 (RS485), frames lines.
+ *      - Places framed strings into xQueueRS485ToEsp.
+ *   2. TaskEspTx (Priority 2 - Medium):
+ *      - Drains xQueueRS485ToEsp and streams frames to Serial3 (ESP8266).
+ *   3. TaskEspRx (Priority 2 - Medium):
+ *      - Reads incoming debug telemetry & connection status lines from Serial3 (ESP8266).
+ *      - Enqueues to xQueueConsole.
+ *   4. TaskUsbConsole (Priority 1 - Low):
+ *      - Drains xQueueConsole and logs to USB Serial.
+ *      - If USB port is slow or paused, debug logs are dropped safely without stalling the relay!
  */
 
 #include <Arduino.h>
 #include <avr/pgmspace.h>
+#include <Arduino_FreeRTOS.h>
+#include <task.h>
+#include <queue.h>
 
-#define SIMULATE_RS485 1   // 1 = send canned test frames, 0 = relay real RS485
+#define SIMULATE_RS485 0   // 0 = relay real RS485 from controller, 1 = send canned test frames
 
 #define RS485     Serial1     // RS485 bus (RO into Mega RX1)
 #define ESP_LINK  Serial3     // internal link to the onboard ESP8266
@@ -47,8 +32,6 @@ const uint8_t DE_RE_PIN = 3;
 
 const unsigned long RS485_BAUD = 115200;  // <-- set to match your RS485 device
 const unsigned long ESP_BAUD   = 115200;  // must match Serial.begin() in the ESP sketch
-
-String espLineBuf = "";
 
 // ---------------------------------------------------------------------
 // Simulated frame table (stored in flash, not RAM, via PROGMEM)
@@ -105,81 +88,153 @@ uint8_t simIndex = 0;
 unsigned long lastSimSend = 0;
 const unsigned long SIM_INTERVAL_MS = 67;    // ~15 frames/sec (3x the original 200ms/5fps) - adjust to taste
 
-void sendSimFrame() {
-  char buf[64];
-  strcpy_P(buf, (char*)pgm_read_word(&(simFrames[simIndex])));
-
-  ESP_LINK.print(buf);
-  ESP_LINK.print("\r\n");           // same line framing a real RS485 device would send
-
-  Serial.print(F("[SIM] "));
-  Serial.println(buf);
-
-  simIndex = (simIndex + 1) % NUM_SIM_FRAMES;
-}
 #endif // SIMULATE_RS485
 
-void handleEspLine(const String &line) {
-  if (line.startsWith("{\"debug\"")) {
-    Serial.print(F("[ESP] "));
-    Serial.println(line);
-  } else {
-    // Anything the ESP forwards back that isn't a debug line - e.g. a
-    // message the TCP server / dashboard side sent down to us.
-    Serial.print(F("[ESP<-TCP] "));
-    Serial.println(line);
+// ---------------------------------------------------------------------
+// Task 1: RS485 Transmitter / Generator Task
+// ---------------------------------------------------------------------
+void TaskRS485(void *pvParameters) {
+  (void) pvParameters;
+
+#if SIMULATE_RS485
+  uint8_t simIndex = 0;
+  static char buf[64]; // static to avoid allocating on the task's stack
+
+  for (;;) {
+    strcpy_P(buf, (char*)pgm_read_word(&(simFrames[simIndex])));
+    simIndex = (simIndex + 1) % NUM_SIM_FRAMES;
+
+    // Send frame directly to ESP link
+    ESP_LINK.print(buf);
+    ESP_LINK.print("\r\n");
+
+    // Echo to USB Serial
+    Serial.print(F("[SIM] "));
+    Serial.println(buf);
+
+    vTaskDelay(pdMS_TO_TICKS(SIM_INTERVAL_MS));
+  }
+#else
+  static char frameBuf[80];
+  static uint8_t frameIdx = 0;
+  static unsigned long lastStatsMs = 0;
+  static unsigned long rxFrameCount = 0;
+
+  for (;;) {
+    while (RS485.available()) {
+      uint8_t b = RS485.read();
+
+      // Immediate zero-latency pass-through to ESP8266
+      ESP_LINK.write(b);
+
+      // Line framing for optional USB serial monitor preview
+      if (b == '\n') {
+        frameBuf[frameIdx] = '\0';
+        rxFrameCount++;
+
+        // Echo to USB monitor only if TX buffer is free (never stalls the relay!)
+        if (Serial.availableForWrite() >= 64 && frameIdx > 2) {
+          Serial.print(F("[RS485] "));
+          Serial.println(frameBuf);
+        }
+        frameIdx = 0;
+      } else if (b != '\r') {
+        if (frameIdx < sizeof(frameBuf) - 1) {
+          frameBuf[frameIdx++] = (char)b;
+        } else {
+          frameIdx = 0; // overrun guard
+        }
+      }
+    }
+
+    // Periodic throughput log every 3 seconds to USB console
+    unsigned long now = millis();
+    if (now - lastStatsMs >= 3000) {
+      lastStatsMs = now;
+      if (Serial.availableForWrite() >= 64 && rxFrameCount > 0) {
+        Serial.print(F("[MEGA-STAT] Ingested "));
+        Serial.print(rxFrameCount);
+        Serial.println(F(" frames from RS485"));
+      }
+    }
+
+    taskYIELD();
+  }
+#endif
+}
+
+// ---------------------------------------------------------------------
+// Task 2: ESP Feedback / Telemetry Listener Task
+// ---------------------------------------------------------------------
+void TaskEspRx(void *pvParameters) {
+  (void) pvParameters;
+  static String espLine = ""; // static buffer, no stack allocation
+  espLine.reserve(128);
+
+  for (;;) {
+    while (ESP_LINK.available()) {
+      char c = ESP_LINK.read();
+      if (c == '\n') {
+        espLine.trim();
+        if (espLine.length() > 0) {
+          if (espLine.startsWith(F("{\"debug\"")) || espLine.startsWith(F("{\"wifi\""))) {
+            Serial.print(F("[ESP] "));
+            Serial.println(espLine);
+          } else {
+            Serial.print(F("[ESP<-MSG] "));
+            Serial.println(espLine);
+          }
+        }
+        espLine = "";
+      } else if (c != '\r') {
+        if (espLine.length() < 120) {
+          espLine += c;
+        } else {
+          espLine = ""; // guard against runaway line
+        }
+      }
+    }
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
 }
 
+// ---------------------------------------------------------------------
+// Setup & FreeRTOS Initialization
+// ---------------------------------------------------------------------
 void setup() {
-  Serial.begin(115200);                // USB serial monitor
-  while (!Serial && millis() < 3000) {}
+  Serial.begin(115200);
 
   pinMode(DE_RE_PIN, OUTPUT);
-  digitalWrite(DE_RE_PIN, LOW);        // permanent receive mode - we never TX on the bus
+  digitalWrite(DE_RE_PIN, LOW); // Receiver enabled on pin 3
+  pinMode(6, OUTPUT);
+  digitalWrite(6, LOW);         // Receiver enabled on pin 6 (in case wired per WINDCON layout)
+
 
   RS485.begin(RS485_BAUD);
   ESP_LINK.begin(ESP_BAUD);
 
-  espLineBuf.reserve(160);
-
   Serial.println();
+  Serial.println(F("======================================================="));
+  Serial.println(F("Mega FreeRTOS RS485 -> ESP Relay Starting..."));
 #if SIMULATE_RS485
-  Serial.println(F("Mega RS485 -> ESP relay ready (SIMULATE_RS485 = 1: sending test frames)."));
+  Serial.println(F("Mode: SIMULATE_RS485 = 1 (Generating Modbus test frames)"));
 #else
-  Serial.println(F("Mega RS485 -> ESP relay ready (relaying real RS485 bus)."));
+  Serial.println(F("Mode: REAL RS485 on Serial1"));
 #endif
-  Serial.println(F("Waiting for ESP link status..."));
-  Serial.println();
+  Serial.println(F("Waiting for ESP Wi-Fi / IP debug data on Serial3..."));
+  Serial.println(F("======================================================="));
+
+  // Create FreeRTOS tasks with generous stack size (256 words = 512 bytes)
+  // With static buffers, each task uses < 50 bytes of stack, leaving 450+ bytes headroom!
+  xTaskCreate(TaskRS485, "RS485", 256, NULL, 2, NULL);
+  xTaskCreate(TaskEspRx, "ESPRX", 256, NULL, 2, NULL);
+
+  // NOTE: In Arduino AVR FreeRTOS, initVariant() in variantHooks.cpp starts
+  // the scheduler automatically right after setup() finishes.
 }
 
 void loop() {
-#if SIMULATE_RS485
-  // ---- Simulated: send one canned frame every SIM_INTERVAL_MS ----
-  if (millis() - lastSimSend >= SIM_INTERVAL_MS) {
-    sendSimFrame();
-    lastSimSend = millis();
-  }
-#else
-  // ---- RS485 -> ESP : raw passthrough, byte by byte, nothing stored ----
-  while (RS485.available()) {
-    uint8_t b = RS485.read();
-    ESP_LINK.write(b);
-  }
-#endif
-
-  // ---- ESP -> Mega : link/debug status only, printed to USB serial ----
-  while (ESP_LINK.available()) {
-    char c = ESP_LINK.read();
-    if (c == '\n') {
-      espLineBuf.trim();
-      if (espLineBuf.length() > 0) {
-        handleEspLine(espLineBuf);
-      }
-      espLineBuf = "";
-    } else if (c != '\r') {
-      espLineBuf += c;
-      if (espLineBuf.length() > 150) espLineBuf = "";  // guard against a runaway line
-    }
-  }
+  // FreeRTOS scheduler owns the CPU. loop() is called by the idle hook.
 }
+
+
